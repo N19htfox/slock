@@ -5,6 +5,7 @@
 #endif
 
 #include <ctype.h>
+#include <cairo/cairo-xlib.h>
 #include <errno.h>
 #include <grp.h>
 #include <pwd.h>
@@ -22,6 +23,8 @@
 #include <security/pam_appl.h>
 #include <security/pam_misc.h>
 
+#include <pthread.h>
+#include <time.h>
 #include "arg.h"
 #include "util.h"
 
@@ -51,6 +54,14 @@ struct xrandr {
 	int errbase;
 };
 
+struct displayData{
+	struct lock **locks;
+	Display* dpy;
+	int nscreens;
+	cairo_t **crs;
+	cairo_surface_t **surfaces;
+};
+static pthread_mutex_t mutex= PTHREAD_MUTEX_INITIALIZER;
 #include "config.h"
 
 static void
@@ -158,9 +169,62 @@ gethash(void)
 	return hash;
 }
 
+/* Function that displays given time on the given screen */
+static void
+refresh(Display *dpy, Window win , int screen, struct tm timeval, cairo_t* cr, cairo_surface_t* sfc)
+{
+	static char buf[64];
+	int xpos,ypos;
+
+    // Build the date/time string
+    strftime(buf, sizeof(buf), timeformat, &timeval);
+	XClearWindow(dpy, win);
+
+    // Setup Cairo font settings
+    unsigned int r, g, b;
+    if (sscanf(textcolor, "#%02x%02x%02x", &r, &g, &b) != 3)
+        return;
+
+    cairo_set_source_rgb(cr, r, g, b);
+	cairo_select_font_face(cr, textfamily, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, textsize);
+
+    // Measure the cairo text width for centering
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, buf, &ext);
+
+    // Use text extents to determine proper positioning
+    xpos = (DisplayWidth(dpy, screen) - ext.width) / 2 - ext.x_bearing;
+    ypos = (DisplayHeight(dpy, screen) - ext.height) / 2 - ext.y_bearing;
+
+    // Draw the text
+	cairo_move_to(cr, xpos, ypos);
+	cairo_show_text(cr, buf);
+	cairo_surface_flush(sfc);
+	XFlush(dpy);
+}
+
+static void*
+displayTime(void* input)
+{ /*Thread that keeps track of time and refreshes it every second */
+    struct displayData* displayData=(struct displayData*)input;
+    while (1){
+        pthread_mutex_lock(&mutex); /*Mutex to prevent interference with refreshing screen while typing password*/
+        time_t rawtime;
+        time(&rawtime);
+        struct tm tm = *localtime(&rawtime);
+        for (int k=0;k<displayData->nscreens;k++){
+            refresh(displayData->dpy, displayData->locks[k]->win, displayData->locks[k]->screen, tm,displayData->crs[k],displayData->surfaces[k]);
+        }
+        pthread_mutex_unlock(&mutex);
+        sleep(1);
+    }
+    return NULL;
+}
+
 static void
 readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
-       const char *hash)
+       const char *hash,cairo_t **crs,cairo_surface_t **surfaces)
 {
 	XRRScreenChangeNotifyEvent *rre;
 	char buf[32];
@@ -243,17 +307,23 @@ readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
 			}
 			color = len ? INPUT : ((failure || failonclear) ? FAILED : INIT);
 			if (running && oldc != color) {
+		        pthread_mutex_lock(&mutex); /*Stop the time refresh thread from interfering*/
 				for (screen = 0; screen < nscreens; screen++) {
 					XSetWindowBorder(dpy,
 					                     locks[screen]->win,
 					                     locks[screen]->colors[color]);
-					// XClearWindow(dpy, locks[screen]->win);
+					//XClearWindow(dpy, locks[screen]->win);
+                    time_t rawtime;
+                    time(&rawtime);
+	                refresh(dpy, locks[screen]->win,locks[screen]->screen, *localtime(&rawtime),crs[screen],surfaces[screen]);
+					/*Redraw the time after screen cleared*/
 				}
-				XSync(dpy, False);
+				pthread_mutex_unlock(&mutex);
 				oldc = color;
 			}
 		} else if (rr->active && ev.type == rr->evbase + RRScreenChangeNotify) {
 			rre = (XRRScreenChangeNotifyEvent*)&ev;
+		    pthread_mutex_lock(&mutex); /*Stop the time refresh thread from interfering.*/
 			for (screen = 0; screen < nscreens; screen++) {
 				if (locks[screen]->win == rre->window) {
 					if (rre->rotation == RR_Rotate_90 ||
@@ -267,6 +337,8 @@ readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
 					break;
 				}
 			}
+
+				pthread_mutex_unlock(&mutex);
 		} else {
 			for (screen = 0; screen < nscreens; screen++)
 				XRaiseWindow(dpy, locks[screen]->win);
@@ -398,7 +470,9 @@ main(int argc, char **argv) {
 	/* the contents of hash are used to transport the current user name */
 	hash = gethash();
 	errno = 0;
-
+	if (!crypt("", hash))
+		die("slock: crypt: %s\n", strerror(errno));
+	XInitThreads();
 	if (!(dpy = XOpenDisplay(NULL)))
 		die("slock: cannot open display\n");
 
@@ -441,7 +515,33 @@ main(int argc, char **argv) {
 	}
 
 	/* everything is now blank. Wait for the correct password */
-	readpw(dpy, &rr, locks, nscreens, hash);
+	pthread_t thredid;
+    /* Create Cairo drawables upon which the time will be shown. */
+    struct displayData displayData;
+	cairo_surface_t **surfaces;
+	cairo_t **crs;
+    if (!(surfaces=calloc(nscreens, sizeof(cairo_surface_t*)))){
+		die("Out of memory");
+	}
+	if (!(crs=calloc(nscreens, sizeof(cairo_t*)))){
+		die("Out of memory");
+	}
+	for (int k=0;k<nscreens;k++){
+		Drawable win=locks[k]->win;
+		int screen=locks[k]->screen;
+		XMapWindow(dpy, win);
+		surfaces[k]=cairo_xlib_surface_create(dpy, win, DefaultVisual(dpy, screen),DisplayWidth(dpy, screen) , DisplayHeight(dpy, screen));
+		crs[k]=cairo_create(surfaces[k]);
+	}
+	displayData.dpy=dpy;
+	displayData.locks=locks;
+	displayData.nscreens=nscreens;
+	displayData.crs=crs;
+	displayData.surfaces=surfaces;
+    /*Start the thread that redraws time every 5 seconds*/
+	pthread_create(&thredid, NULL, displayTime, &displayData);
+	/*Wait for the password*/
+	readpw(dpy, &rr, locks, nscreens, hash,crs,surfaces);
 
 	return 0;
 }

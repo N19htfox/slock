@@ -1,3 +1,9 @@
+/*Font settings for the time text*/
+static const float textsize=64.0;
+static const char* textfamily="serif";
+static const char textcolor[] = "#e0e0e0";
+static const char *timeformat = "%m/%d/%Y %H:%M:%S";
+
 static const char *colorname[NUMCOLS] = {
 	[INIT] =   "black",     /* after initialization */
 	[INPUT] =  "#005577",   /* during input */
