@@ -1,4 +1,5 @@
 /* See LICENSE file for license details. */
+#include <cairo/cairo.h>
 #define _XOPEN_SOURCE 500
 #if HAVE_SHADOW_H
 #include <shadow.h>
@@ -22,6 +23,7 @@
 #include <X11/Xutil.h>
 #include <security/pam_appl.h>
 #include <security/pam_misc.h>
+#include <fontconfig/fontconfig.h>
 #include <Imlib2.h>
 
 #include <pthread.h>
@@ -173,45 +175,125 @@ gethash(void)
 	return hash;
 }
 
+typedef struct
+{
+    FcChar8 *family;
+    int weight, slant;
+    double size;
+} fnt;
+
+static fnt *fonts;
+
 /* Function that displays given time on the given screen */
 static void
 refresh(Display *dpy, Window win , int screen, struct tm timeval, cairo_t* cr, cairo_surface_t* sfc)
 {
-	static char buf[64];
+	static char lines[16][64];
 	int xpos,ypos;
 
-    // Build the date/time string
-    strftime(buf, sizeof(buf), timeformat, &timeval);
 	XClearWindow(dpy, win);
 
-    // Setup Cairo font settings
+    // Convert font color
     unsigned int r, g, b;
     if (sscanf(textcolor, "#%02x%02x%02x", &r, &g, &b) != 3)
         return;
 
-    cairo_set_source_rgb(cr, r, g, b);
-	cairo_select_font_face(cr, textfamily, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-    cairo_set_font_size(cr, textsize);
+    // Setup Cairo font settings
+    cairo_set_source_rgba(cr, 
+            ((double)r) / 255.0, 
+            ((double)g) / 255.0, 
+            ((double)b) / 255.0, 
+            textopacity);
 
-    // Measure the cairo text width for centering
+    int height = 0;
+
     cairo_text_extents_t ext;
-    cairo_text_extents(cr, buf, &ext);
+    // Build the date/time strings and measure
+    for(int i = 0; i < LENGTH(timestrings); ++i)
+    {
+        const char *fmt = timestrings[i].text;
+        strftime(lines[i], sizeof(lines[i]), fmt, &timeval);
+
+        // Set up cairo font for this line
+        fnt font = fonts[timestrings[i].font_index];
+
+        cairo_select_font_face(cr,
+            (char *)font.family,
+            font.slant == FC_SLANT_ITALIC ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+            font.weight >= FC_WEIGHT_BOLD ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+
+        cairo_set_font_size(cr, font.size);
+
+        // Measure the cairo text width and height for centering
+        cairo_text_extents(cr, lines[i], &ext);
+        height += ext.height;
+    }
 
     // Use text extents to determine proper positioning
-    xpos = (DisplayWidth(dpy, screen) - ext.width) / 2 - ext.x_bearing;
-    ypos = (DisplayHeight(dpy, screen) - ext.height) / 2 - ext.y_bearing;
+    ypos = (DisplayHeight(dpy, screen) - height) / 2;
 
     // Draw the text
-	cairo_move_to(cr, xpos, ypos);
-	cairo_show_text(cr, buf);
+    for( int i = 0; i < LENGTH(timestrings); ++i)
+    {
+        // Set up cairo font for this line
+        fnt font = fonts[timestrings[i].font_index];
+
+        cairo_select_font_face(cr,
+            (char *)font.family,
+            font.slant == FC_SLANT_ITALIC ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
+            font.weight >= FC_WEIGHT_BOLD ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+
+        cairo_set_font_size(cr, font.size);
+
+        // Measure the width for this line for centering
+        cairo_text_extents(cr, lines[i], &ext);
+        xpos = (DisplayWidth(dpy, screen) - ext.width) / 2 - ext.x_bearing;
+
+        // Draw text
+        cairo_move_to(cr, xpos, ypos);
+        cairo_show_text(cr, lines[i]);
+
+        // Increment the y position
+        ypos += ext.height - ext.y_bearing;
+    }
+
 	cairo_surface_flush(sfc);
 	XFlush(dpy);
+}
+
+static void
+load_fonts(void)
+{
+    fonts = malloc(LENGTH(timefonts) * sizeof(fnt));
+
+    for( int i = 0; i < LENGTH(timefonts); ++i )
+    {
+        FcPattern *pattern = FcNameParse((FcChar8 *)timefonts[i]);
+        FcConfigSubstitute(NULL, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+
+        FcResult result;
+        FcPattern *match = FcFontMatch(NULL, pattern, &result);
+
+        // Extract font data from fontstring
+        FcPatternGetString(match, FC_FAMILY, 0, &fonts[i].family);
+        FcPatternGetDouble(match, FC_SIZE, 0, &fonts[i].size);
+        FcPatternGetInteger(match, FC_WEIGHT, 0, &fonts[i].weight);
+        FcPatternGetInteger(match, FC_SLANT, 0, &fonts[i].slant);
+    }
+}
+
+static void
+free_fonts(void)
+{
+    free(fonts);
 }
 
 static void*
 displayTime(void* input)
 { /*Thread that keeps track of time and refreshes it every second */
     struct displayData* displayData=(struct displayData*)input;
+    load_fonts();
     while (1){
         pthread_mutex_lock(&mutex); /*Mutex to prevent interference with refreshing screen while typing password*/
         time_t rawtime;
@@ -223,6 +305,8 @@ displayTime(void* input)
         pthread_mutex_unlock(&mutex);
         sleep(1);
     }
+
+    free_fonts();
     return NULL;
 }
 
