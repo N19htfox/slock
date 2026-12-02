@@ -27,17 +27,21 @@ static const char *colorname[NUMCOLS] = {
 /* treat a cleared input like a wrong password (color) */
 static const int failonclear = 0;
 
-/*Enable blur*/
+/* Background effects */
+
+/* Enable background blur */
 #define BLUR
 
-/*Set blur radius*/
-static const int blurRadius=100;
+/* Blur settings */
+static const float blurScale = 0.25f;
+static const float blurSigma = 12.0f;
 
-/*Enable Pixelation*/
-//#define PIXELATION
+/* Frosted glass tint */
+static const char backgroundTint[] = "#171323";
+static const float backgroundTintOpacity = 0.70f;
 
-/*Set pixelation radius*/
-static const int pixelSize=0;
+/* Color saturation (0.0 = grayscale, 1.0 = original) */
+static const float backgroundSaturation = 0.65f;
 
 /* border width in pixels */
 static const int BORDER_WIDTH = 3;

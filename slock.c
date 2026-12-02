@@ -25,11 +25,13 @@
 #include <security/pam_misc.h>
 #include <fontconfig/fontconfig.h>
 #include <Imlib2.h>
+#include <stdint.h>
 
 #include <pthread.h>
 #include <time.h>
 #include "arg.h"
 #include "util.h"
+#include "background.h"
 
 char *argv0;
 static int pam_conv(int num_msg, const struct pam_message **msg, struct pam_response **resp, void *appdata_ptr);
@@ -460,7 +462,6 @@ lockscreen(Display *dpy, struct xrandr *rr, int screen)
         imlib_context_set_colormap(DefaultColormap(dpy, lock->screen));
         imlib_context_set_drawable(lock->bgmap);
         imlib_render_image_on_drawable(0, 0);
-        imlib_free_image();
     }
 	for (i = 0; i < NUMCOLS; i++) {
 		XAllocNamedColor(dpy, DefaultColormap(dpy, lock->screen),
@@ -587,60 +588,43 @@ main(int argc, char **argv) {
 	if (setuid(duid) < 0)
 		die("slock: setuid: %s\n", strerror(errno));
 
-	/*Create screenshot Image*/
+	/* Capture screenshot */
 	Screen *scr = ScreenOfDisplay(dpy, DefaultScreen(dpy));
-	image = imlib_create_image(scr->width,scr->height);
+
+	image = imlib_create_image(scr->width, scr->height);
+	if (!image)
+		die("slock: failed to create screenshot image\n");
+
 	imlib_context_set_image(image);
 	imlib_context_set_display(dpy);
-	imlib_context_set_visual(DefaultVisual(dpy,0));
-	imlib_context_set_drawable(RootWindow(dpy,XScreenNumberOfScreen(scr)));	
-	imlib_copy_drawable_to_image(0,0,0,scr->width,scr->height,0,0,1);
+	imlib_context_set_visual(DefaultVisual(dpy, DefaultScreen(dpy)));
+	imlib_context_set_drawable(
+		RootWindow(dpy, DefaultScreen(dpy)));
 
+	imlib_copy_drawable_to_image(
+		0, 0, 0, scr->width, scr->height, 0, 0, 1);
+
+	/* Process screenshot */
 #ifdef BLUR
-
-	/*Blur function*/
-	imlib_image_blur(blurRadius);
-#endif // BLUR	
-
-#ifdef PIXELATION
-	/*Pixelation*/
-	int width = scr->width;
-	int height = scr->height;
-	
-	for(int y = 0; y < height; y += pixelSize)
 	{
-		for(int x = 0; x < width; x += pixelSize)
-		{
-			int red = 0;
-			int green = 0;
-			int blue = 0;
+		uint32_t *pixels = imlib_image_get_data();
 
-			Imlib_Color pixel; 
-			Imlib_Color* pp;
-			pp = &pixel;
-			for(int j = 0; j < pixelSize && j < height; j++)
-			{
-				for(int i = 0; i < pixelSize && i < width; i++)
-				{
-					imlib_image_query_pixel(x+i,y+j,pp);
-					red += pixel.red;
-					green += pixel.green;
-					blue += pixel.blue;
-				}
-			}
-			red /= (pixelSize*pixelSize);
-			green /= (pixelSize*pixelSize);
-			blue /= (pixelSize*pixelSize);
-			imlib_context_set_color(red,green,blue,pixel.alpha);
-			imlib_image_fill_rectangle(x,y,pixelSize,pixelSize);
-			red = 0;
-			green = 0;
-			blue = 0;
+		if (!pixels)
+			die("slock: failed to get screenshot pixels\n");
+
+		if (process_background(
+				pixels, scr->width, scr->height,
+				blurScale, blurSigma,
+				backgroundSaturation,
+				backgroundTint, backgroundTintOpacity) < 0) {
+			imlib_image_put_back_data(pixels);
+			die("slock: failed to process background\n");
 		}
+
+		imlib_image_put_back_data(pixels);
 	}
-	
-	
 #endif
+
 	/* check for Xrandr support */
 	rr.active = XRRQueryExtension(dpy, &rr.evbase, &rr.errbase);
 
